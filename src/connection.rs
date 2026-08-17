@@ -152,6 +152,20 @@ impl AcsConnection {
 
         if let Some(obj) = json.as_object() {
             for (key, value) in obj {
+                // GenieACS decorates every container with its own metadata keys
+                // ("_object", "_timestamp", "_writable", ...) next to the real
+                // children. Leaf metadata ("_value"/"_type"/"_writable") is read
+                // from the parent below, so nothing underscore-prefixed ever
+                // belongs in the tree as a node of its own -- otherwise callers
+                // enumerating a container's keys mistake the metadata for
+                // object instances.
+                if key.starts_with('_') {
+                    if self.parse_debug_log {
+                        eprintln!("[parse_device_tree] Skipping metadata key: {}", key);
+                    }
+                    continue;
+                }
+
                 if self.parse_debug_log {
                     eprintln!("[parse_device_tree] Processing key: {}", key);
                 }
@@ -696,5 +710,99 @@ impl AcsConnection {
                 response.status()
             )));
         }
+    }
+}
+
+#[cfg(test)]
+mod parse_device_tree_tests {
+    use super::*;
+
+    /// Shape of a real GenieACS projection: containers carry "_object",
+    /// "_timestamp" and "_writable" alongside their actual children.
+    const REAL_PROJECTION: &str = r#"{
+        "_object": true,
+        "_timestamp": "2026-08-17T10:00:00.000Z",
+        "_writable": false,
+        "WiFi": {
+            "_object": true,
+            "_timestamp": "2026-08-17T10:00:00.000Z",
+            "SSID": {
+                "_object": true,
+                "_writable": true,
+                "1": {
+                    "_object": true,
+                    "_timestamp": "2026-08-17T10:00:00.000Z",
+                    "SSID": {
+                        "_value": "wlan-24",
+                        "_type": "xsd:string",
+                        "_timestamp": "2026-08-17T10:00:00.000Z",
+                        "_writable": true
+                    }
+                }
+            },
+            "AccessPoint": {
+                "_object": true,
+                "_timestamp": "2026-08-17T10:00:00.000Z",
+                "1": {
+                    "_object": true,
+                    "AssociatedDevice": {
+                        "_object": true,
+                        "_timestamp": "2026-08-17T10:00:00.000Z",
+                        "_writable": false,
+                        "1": {
+                            "_object": true,
+                            "MACAddress": {
+                                "_value": "92:68:AB:CD:EF:01",
+                                "_type": "xsd:string",
+                                "_writable": false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }"#;
+
+    fn conn() -> AcsConnection {
+        AcsConnection::new(AcsType::GenieAcs, "http://localhost".to_string())
+    }
+
+    #[test]
+    fn metadata_keys_do_not_become_nodes() {
+        let json: Value = serde_json::from_str(REAL_PROJECTION).expect("must decode");
+        let tree = conn().parse_device_tree(&json);
+
+        for meta in ["_object", "_timestamp", "_writable"] {
+            assert!(tree.get_subnode(meta).is_none(), "root kept {}", meta);
+        }
+
+        let assoc = tree
+            .get_subnode("WiFi")
+            .and_then(|n| n.get_subnode("AccessPoint"))
+            .and_then(|n| n.get_subnode("1"))
+            .and_then(|n| n.get_subnode("AssociatedDevice"))
+            .expect("instance container must be present");
+
+        // Only the instance is left: callers enumerating the keys of a container
+        // must not see its metadata siblings as instances of their own.
+        let keys: Vec<&String> = assoc.subnodes.keys().collect();
+        assert_eq!(keys, vec!["1"]);
+    }
+
+    #[test]
+    fn leaf_values_are_still_parsed() {
+        let json: Value = serde_json::from_str(REAL_PROJECTION).expect("must decode");
+        let tree = conn().parse_device_tree(&json);
+
+        let ssid = tree
+            .get_subnode("WiFi")
+            .and_then(|n| n.get_subnode("SSID"))
+            .and_then(|n| n.get_subnode("1"))
+            .and_then(|n| n.get_subnode("SSID"))
+            .expect("SSID leaf must be present");
+
+        assert_eq!(ssid.value, "wlan-24");
+        assert_eq!(ssid.value_type, "xsd:string");
+        assert!(ssid.writable);
     }
 }
