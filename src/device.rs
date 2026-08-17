@@ -95,7 +95,7 @@ pub struct AcsDevice {
 mod task_decoding_tests {
     use super::*;
 
-    /// Verbatim shape of a real GenieACS task, including the numeric VLANID
+    /// Verbatim shape of a real GenieACS task, including the numeric channel
     /// that used to abort decoding of the whole list.
     const REAL_TASK: &str = r#"[{
         "_id": "6a70bcd119fba5c24fb7df40",
@@ -103,7 +103,7 @@ mod task_decoding_tests {
         "device": "8C1F64EC-Generic-V0000%2D0002",
         "parameterValues": [
             ["Device.WiFi.SSID.1.SSID", "ssid24ghz"],
-            ["Device.WiFi.X_VOOST_Bridge.1.VLANID", 2],
+            ["Device.WiFi.Radio.1.Channel", 2],
             ["Device.WiFi.AccessPoint.1.Enable", true],
             ["Device.WiFi.SSID.2.SSID", "ssid5ghz", "xsd:string"]
         ]
@@ -123,7 +123,7 @@ mod task_decoding_tests {
         // The number and the boolean survive as their textual form.
         assert_eq!(
             t.parameter_values[1],
-            vec!["Device.WiFi.X_VOOST_Bridge.1.VLANID", "2"]
+            vec!["Device.WiFi.Radio.1.Channel", "2"]
         );
         assert_eq!(
             t.parameter_values[2],
