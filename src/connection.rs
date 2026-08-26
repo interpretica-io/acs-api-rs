@@ -143,7 +143,57 @@ impl AcsConnection {
         }
     }
 
-    fn parse_device_tree(&self, json: &Value) -> DataNode {
+    /// GenieACS writes "_timestamp" as an ISO-8601 string, and occasionally as
+    /// epoch milliseconds. Only the ordering of these values is ever used, so
+    /// anything unparseable is simply absent rather than defaulted to a number
+    /// that would sort.
+    fn parse_timestamp(v: &Value) -> Option<i64> {
+        match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => {
+                // "2026-08-26T01:57:41.714Z" -> epoch millis, without pulling
+                // in a date crate for a field that is only ever compared.
+                let b = s.as_bytes();
+                if b.len() < 19 {
+                    return None;
+                }
+                let num = |a: usize, z: usize| -> Option<i64> {
+                    s.get(a..z).and_then(|x| x.parse::<i64>().ok())
+                };
+                let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+                let (h, mi, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+                let ms = if b.len() >= 23 && b[19] == b'.' {
+                    num(20, 23).unwrap_or(0)
+                } else {
+                    0
+                };
+                // Days since the epoch by Howard Hinnant's civil_from_days.
+                let y2 = if mo <= 2 { y - 1 } else { y };
+                let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+                let yoe = y2 - era * 400;
+                let mp = (mo + 9) % 12;
+                let doy = (153 * mp + 2) / 5 + d - 1;
+                let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                let days = era * 146097 + doe - 719468;
+                Some(((days * 86400 + h * 3600 + mi * 60 + sec) * 1000) + ms)
+            }
+            _ => None,
+        }
+    }
+
+    /// Walk the GenieACS device document into a DataNode, collecting the
+    /// "_timestamp" it puts on every node, keyed by full parameter path.
+    ///
+    /// It cannot travel in the DataNode itself: that type is serialised into
+    /// the caller's database and is built as a struct literal in a dozen
+    /// places, so a new field would change stored documents everywhere. A map
+    /// alongside costs one allocation and leaves both alone.
+    fn parse_device_tree_ts(
+        &self,
+        json: &Value,
+        prefix: &str,
+        ts: &mut Option<&mut HashMap<String, i64>>,
+    ) -> DataNode {
         let mut root = DataNode::new();
 
         if self.parse_debug_log {
@@ -164,6 +214,17 @@ impl AcsConnection {
                         eprintln!("[parse_device_tree] Skipping metadata key: {}", key);
                     }
                     continue;
+                }
+
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{}.{}", prefix, key)
+                };
+                if let Some(map) = ts.as_deref_mut() {
+                    if let Some(t) = value.get("_timestamp").and_then(Self::parse_timestamp) {
+                        map.insert(path.clone(), t);
+                    }
                 }
 
                 if self.parse_debug_log {
@@ -202,7 +263,7 @@ impl AcsConnection {
                             child_node.writable = false;
                         }
                     } else {
-                        child_node = self.parse_device_tree(value);
+                        child_node = self.parse_device_tree_ts(value, &path, ts);
                     }
                 }
 
@@ -218,6 +279,22 @@ impl AcsConnection {
         device_id: String,
         parameter_names: Vec<String>,
     ) -> Result<DataNode, Box<dyn std::error::Error>> {
+        self.get_parameter_values_ts(device_id, parameter_names)
+            .map(|(node, _)| node)
+    }
+
+    /// The tree, plus what GenieACS says about when each node was last heard
+    /// from, keyed by full parameter path ("Device.WiFi.SSID.1.SSID").
+    ///
+    /// Same single request as get_parameter_values - the timestamps are in the
+    /// response either way and were simply being discarded. Callers use them to
+    /// tell a node the device still reports from one it has stopped reporting:
+    /// GenieACS keeps the latter until something deletes it.
+    pub fn get_parameter_values_ts(
+        &self,
+        device_id: String,
+        parameter_names: Vec<String>,
+    ) -> Result<(DataNode, HashMap<String, i64>), Box<dyn std::error::Error>> {
         if !matches!(self.acs_type, AcsType::GenieAcs) {
             return Err(Box::from("Unknown ACS type"));
         }
@@ -255,7 +332,12 @@ impl AcsConnection {
                 if let Some(root_device_obj) = root_device.as_object() {
                     if root_device_obj.contains_key("Device") {
                         let device_node = &root_device_obj["Device"].clone();
-                        let device_node = self.parse_device_tree(&device_node);
+                        let mut stamps: HashMap<String, i64> = HashMap::new();
+                        let device_node = self.parse_device_tree_ts(
+                            &device_node,
+                            "Device",
+                            &mut Some(&mut stamps),
+                        );
                         let mut root_node = DataNode {
                             value: "".to_string(),
                             value_type: "".to_string(),
@@ -263,7 +345,7 @@ impl AcsConnection {
                             subnodes: HashMap::new(),
                         };
                         root_node.subnodes.insert("Device".to_string(), device_node);
-                        return Ok(root_node);
+                        return Ok((root_node, stamps));
                     }
                 }
             }
@@ -770,7 +852,7 @@ mod parse_device_tree_tests {
     #[test]
     fn metadata_keys_do_not_become_nodes() {
         let json: Value = serde_json::from_str(REAL_PROJECTION).expect("must decode");
-        let tree = conn().parse_device_tree(&json);
+        let tree = conn().parse_device_tree_ts(&json, "", &mut None);
 
         for meta in ["_object", "_timestamp", "_writable"] {
             assert!(tree.get_subnode(meta).is_none(), "root kept {}", meta);
@@ -789,10 +871,30 @@ mod parse_device_tree_tests {
         assert_eq!(keys, vec!["1"]);
     }
 
+    /// The whole point of the map: a caller must be able to ask "when was THIS
+    /// node last heard from" by the same path it addresses the node with.
+    #[test]
+    fn collects_timestamps_by_full_path() {
+        let json: Value = serde_json::from_str(REAL_PROJECTION).expect("must decode");
+        let mut stamps: HashMap<String, i64> = HashMap::new();
+        let _ = conn().parse_device_tree_ts(&json, "Device", &mut Some(&mut stamps));
+
+        assert!(!stamps.is_empty(), "no timestamps collected at all");
+        assert!(
+            stamps.keys().all(|k| k.starts_with("Device.")),
+            "paths must be rooted at the prefix given"
+        );
+        assert!(
+            stamps.keys().any(|k| k.contains("WiFi.SSID")),
+            "expected a nested path, got: {:?}",
+            stamps.keys().take(5).collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn leaf_values_are_still_parsed() {
         let json: Value = serde_json::from_str(REAL_PROJECTION).expect("must decode");
-        let tree = conn().parse_device_tree(&json);
+        let tree = conn().parse_device_tree_ts(&json, "", &mut None);
 
         let ssid = tree
             .get_subnode("WiFi")
@@ -804,5 +906,47 @@ mod parse_device_tree_tests {
         assert_eq!(ssid.value, "wlan-24");
         assert_eq!(ssid.value_type, "xsd:string");
         assert!(ssid.writable);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The date arithmetic is hand-rolled, so it is worth pinning: only the
+    /// ORDERING of these values is used, and an off-by-one era or leap rule
+    /// would still produce plausible-looking numbers that sort wrongly across
+    /// a month or year boundary.
+    fn ts(s: &str) -> i64 {
+        AcsConnection::parse_timestamp(&Value::String(s.to_string())).unwrap()
+    }
+
+    #[test]
+    fn parses_iso_timestamps_against_known_epochs() {
+        assert_eq!(ts("1970-01-01T00:00:00.000Z"), 0);
+        assert_eq!(ts("2000-01-01T00:00:00.000Z"), 946_684_800_000);
+        assert_eq!(ts("2026-08-26T01:57:41.714Z"), 1_787_709_461_714);
+        // Without a fractional part.
+        assert_eq!(ts("2026-08-26T01:57:41Z"), 1_787_709_461_000);
+    }
+
+    #[test]
+    fn orders_across_leap_days_and_boundaries() {
+        assert!(ts("2024-02-28T23:59:59.000Z") < ts("2024-02-29T00:00:00.000Z"));
+        assert!(ts("2024-02-29T00:00:00.000Z") < ts("2024-03-01T00:00:00.000Z"));
+        // 1900 is not a leap year, 2000 is - the rule the era arithmetic exists for.
+        assert_eq!(ts("2000-03-01T00:00:00.000Z") - ts("2000-02-28T00:00:00.000Z"), 2 * 86_400_000);
+        assert!(ts("2026-12-31T23:59:59.999Z") < ts("2027-01-01T00:00:00.000Z"));
+    }
+
+    #[test]
+    fn accepts_epoch_millis_and_rejects_junk() {
+        assert_eq!(
+            AcsConnection::parse_timestamp(&Value::Number(1_787_709_461_714i64.into())),
+            Some(1_787_709_461_714)
+        );
+        assert_eq!(AcsConnection::parse_timestamp(&Value::String("".into())), None);
+        assert_eq!(AcsConnection::parse_timestamp(&Value::String("not a date".into())), None);
+        assert_eq!(AcsConnection::parse_timestamp(&Value::Bool(true)), None);
     }
 }
