@@ -49,7 +49,7 @@ impl AcsConnection {
         return encode(device_id).to_string();
     }
 
-    pub fn list_devices(self: &Self) -> Result<Vec<AcsDevice>, Box<dyn std::error::Error>> {
+    pub fn list_devices(&self) -> Result<Vec<AcsDevice>, Box<dyn std::error::Error>> {
         if !matches!(self.acs_type, AcsType::GenieAcs) {
             return Err(Box::from("Unknown ACS type"));
         }
@@ -327,14 +327,14 @@ impl AcsConnection {
             }
             let json: Value = serde_json::from_str(&s)?;
             let root_device_array = json.as_array().unwrap();
-            if root_device_array.len() > 0 {
+            if !root_device_array.is_empty() {
                 let root_device = &root_device_array[0].clone();
                 if let Some(root_device_obj) = root_device.as_object() {
                     if root_device_obj.contains_key("Device") {
                         let device_node = &root_device_obj["Device"].clone();
                         let mut stamps: HashMap<String, i64> = HashMap::new();
                         let device_node = self.parse_device_tree_ts(
-                            &device_node,
+                            device_node,
                             "Device",
                             &mut Some(&mut stamps),
                         );
@@ -935,7 +935,10 @@ mod tests {
         assert!(ts("2024-02-28T23:59:59.000Z") < ts("2024-02-29T00:00:00.000Z"));
         assert!(ts("2024-02-29T00:00:00.000Z") < ts("2024-03-01T00:00:00.000Z"));
         // 1900 is not a leap year, 2000 is - the rule the era arithmetic exists for.
-        assert_eq!(ts("2000-03-01T00:00:00.000Z") - ts("2000-02-28T00:00:00.000Z"), 2 * 86_400_000);
+        assert_eq!(
+            ts("2000-03-01T00:00:00.000Z") - ts("2000-02-28T00:00:00.000Z"),
+            2 * 86_400_000
+        );
         assert!(ts("2026-12-31T23:59:59.999Z") < ts("2027-01-01T00:00:00.000Z"));
     }
 
@@ -945,8 +948,14 @@ mod tests {
             AcsConnection::parse_timestamp(&Value::Number(1_787_709_461_714i64.into())),
             Some(1_787_709_461_714)
         );
-        assert_eq!(AcsConnection::parse_timestamp(&Value::String("".into())), None);
-        assert_eq!(AcsConnection::parse_timestamp(&Value::String("not a date".into())), None);
+        assert_eq!(
+            AcsConnection::parse_timestamp(&Value::String("".into())),
+            None
+        );
+        assert_eq!(
+            AcsConnection::parse_timestamp(&Value::String("not a date".into())),
+            None
+        );
         assert_eq!(AcsConnection::parse_timestamp(&Value::Bool(true)), None);
     }
 }

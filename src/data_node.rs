@@ -13,6 +13,12 @@ pub struct DataNode {
 
 unsafe impl Send for DataNode {}
 
+impl Default for DataNode {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DataNode {
     pub fn new() -> Self {
         Self {
@@ -42,7 +48,7 @@ impl DataNode {
             }
 
             let new_node = self.subnodes.get_mut(&idx).unwrap();
-            new_node.merge(&subnode.1);
+            new_node.merge(subnode.1);
         }
     }
 }
