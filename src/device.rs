@@ -89,6 +89,17 @@ pub struct AcsDevice {
 
     #[serde(default = "unset_str", rename = "_registered")]
     pub registered: String,
+
+    /// When the device last reported a "1 BOOT" event: it was powered on or
+    /// rebooted. Empty when the ACS has never seen one.
+    #[serde(default = "unset_str", rename = "_lastBoot")]
+    pub last_boot: String,
+
+    /// When the device last reported a "0 BOOTSTRAP" event: its first contact
+    /// with this ACS, or the first after a factory reset or a reflash that
+    /// cleared its CWMP state. Empty when the ACS has never seen one.
+    #[serde(default = "unset_str", rename = "_lastBootstrap")]
+    pub last_bootstrap: String,
 }
 
 #[cfg(test)]
@@ -143,5 +154,21 @@ mod task_decoding_tests {
         .expect("must decode");
         assert!(tasks[0].parameter_values.is_empty());
         assert_eq!(tasks[0].object_name, "Device.WiFi.SSID");
+    }
+
+    #[test]
+    fn a_device_carries_its_last_boot_and_bootstrap() {
+        let d: Vec<AcsDevice> = serde_json::from_str(
+            r#"[{"_id": "OUI-Class-SN1",
+                 "_lastInform": "2026-12-02T20:15:30.521Z",
+                 "_lastBoot": "2026-12-02T19:58:06.693Z",
+                 "_lastBootstrap": "2026-12-02T19:58:06.693Z",
+                 "_registered": "2026-10-29T09:50:32.904Z"},
+                {"_id": "OUI-Class-SN2"}]"#,
+        )
+        .unwrap();
+        assert_eq!(d[0].last_boot, "2026-12-02T19:58:06.693Z");
+        assert_eq!(d[0].last_bootstrap, "2026-12-02T19:58:06.693Z");
+        assert_eq!(d[1].last_bootstrap, "", "absent when never seen");
     }
 }
