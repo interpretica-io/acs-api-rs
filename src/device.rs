@@ -102,6 +102,57 @@ pub struct AcsDevice {
     pub last_bootstrap: String,
 }
 
+/// A fault the ACS recorded for a device: an RPC the device answered with a
+/// CWMP fault, or one the ACS could not complete. While its task is still
+/// listed, the ACS runs that task again at the device's next session.
+#[derive(Serialize, Deserialize, PartialEq, Clone, Debug)]
+pub struct AcsFault {
+    /// GenieACS: "<device id>:<channel>".
+    #[serde(default = "unset_str", rename = "_id")]
+    pub id: String,
+
+    #[serde(default = "unset_str")]
+    pub device: String,
+
+    /// What faulted: "task_<task id>" for a task, otherwise a provision or
+    /// preset channel.
+    #[serde(default = "unset_str")]
+    pub channel: String,
+
+    /// E.g. "cwmp.9003".
+    #[serde(default = "unset_str")]
+    pub code: String,
+
+    #[serde(default = "unset_str")]
+    pub message: String,
+
+    #[serde(default = "unset_str")]
+    pub timestamp: String,
+
+    /// How many times the ACS has run it again since it first faulted.
+    #[serde(default)]
+    pub retries: u64,
+}
+
+impl AcsFault {
+    /// The id of the task that faulted, when it was a task.
+    pub fn task_id(&self) -> Option<&str> {
+        self.channel.strip_prefix("task_")
+    }
+}
+
+/// What the ACS did with a task it was handed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSubmission {
+    /// The task's id on the ACS; empty when the ACS did not say.
+    pub task_id: String,
+    /// The device ran the task in the session the request started. False
+    /// when it is still queued - the device did not answer in time - or
+    /// faulted; either way it is still listed, and the ACS runs it at the
+    /// device's next session unless it is deleted.
+    pub completed: bool,
+}
+
 #[cfg(test)]
 mod task_decoding_tests {
     use super::*;
@@ -119,6 +170,33 @@ mod task_decoding_tests {
             ["Device.WiFi.SSID.2.SSID", "ssid5ghz", "xsd:string"]
         ]
     }]"#;
+
+    /// Verbatim shape of a GenieACS fault of a setParameterValues task.
+    const REAL_FAULT: &str = r#"[{
+        "_id": "000000-Generic-SERIAL1:task_6b1fc6dd94544e60784fc7bc",
+        "device": "000000-Generic-SERIAL1",
+        "channel": "task_6b1fc6dd94544e60784fc7bc",
+        "timestamp": "2026-12-14T10:37:34.296Z",
+        "code": "cwmp.9003",
+        "message": "Invalid arguments",
+        "detail": {"faultCode": "9003", "faultString": "Invalid arguments"},
+        "retries": 0,
+        "provisions": "[]"
+    }, {
+        "_id": "000000-Generic-SERIAL1:default",
+        "channel": "default",
+        "code": "script.Error"
+    }]"#;
+
+    #[test]
+    fn decodes_faults_and_finds_their_tasks() {
+        let faults: Vec<AcsFault> = serde_json::from_str(REAL_FAULT).expect("must decode");
+        assert_eq!(faults.len(), 2);
+        assert_eq!(faults[0].code, "cwmp.9003");
+        assert_eq!(faults[0].retries, 0);
+        assert_eq!(faults[0].task_id(), Some("6b1fc6dd94544e60784fc7bc"));
+        assert_eq!(faults[1].task_id(), None, "a provision fault has no task");
+    }
 
     #[test]
     fn decodes_tasks_with_non_string_parameter_values() {

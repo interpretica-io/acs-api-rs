@@ -483,6 +483,23 @@ impl AcsConnection {
         add: bool,
         object_name: String,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.submit_add_del_object(device_id, add, object_name)
+            .map(|_| ())
+    }
+
+    /// AddObject / DeleteObject, telling what became of the task.
+    ///
+    /// The ACS accepts the task either way; whether the device ran it is the
+    /// HTTP status (GenieACS: 200 ran, 202 still listed - queued or faulted).
+    /// A task left listed runs again at the device's next session, and for an
+    /// AddObject that may create a second instance, so a caller that needs to
+    /// know can settle it by `task_id`.
+    pub fn submit_add_del_object(
+        &self,
+        device_id: String,
+        add: bool,
+        object_name: String,
+    ) -> Result<TaskSubmission, Box<dyn std::error::Error>> {
         if !matches!(self.acs_type, AcsType::GenieAcs) {
             return Err(Box::from("Unknown ACS type"));
         }
@@ -506,9 +523,8 @@ impl AcsConnection {
         }
 
         // Send a POST request
-        let response = self.client.post(&url).json(&req).send();
-        match response {
-            Ok(ref _resp) => {}
+        let response = match self.client.post(&url).json(&req).send() {
+            Ok(resp) => resp,
             Err(err) => {
                 if self.debug_log {
                     eprintln!(
@@ -520,19 +536,23 @@ impl AcsConnection {
             }
         };
 
-        let response = response.unwrap();
+        let status = response.status();
         if self.debug_log {
-            eprintln!("[add_del_object] Status: {:?}", response.status());
+            eprintln!("[add_del_object] Status: {:?}", status);
         }
 
-        if response.status().is_success() {
-            return Ok(());
-        } else {
-            return Err(Box::from(format!(
-                "Response indicates failure: {}",
-                response.status()
-            )));
+        if !status.is_success() {
+            return Err(Box::from(format!("Response indicates failure: {}", status)));
         }
+        let task_id = response
+            .json::<Value>()
+            .ok()
+            .and_then(|v| v.get("_id").and_then(|id| id.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        return Ok(TaskSubmission {
+            task_id,
+            completed: status == reqwest::StatusCode::OK,
+        });
     }
 
     pub fn del_device(&self, device_id: String) -> Result<(), Box<dyn std::error::Error>> {
@@ -793,6 +813,76 @@ impl AcsConnection {
             )));
         }
     }
+
+    /// The faults the ACS holds for a device.
+    pub fn list_faults(
+        &self,
+        device_id: &str,
+    ) -> Result<Vec<AcsFault>, Box<dyn std::error::Error>> {
+        if !matches!(self.acs_type, AcsType::GenieAcs) {
+            return Err(Box::from("Unknown ACS type"));
+        }
+
+        let url = format!(
+            "{}/faults?query={{\"device\":\"{}\"}}",
+            self.addr,
+            self.encode_device(device_id)
+        );
+
+        if self.debug_log {
+            eprintln!("[list_faults] URL: {}", url);
+        }
+
+        let response = self.client.get(&url).send()?;
+
+        if self.debug_log {
+            eprintln!("[list_faults] Status: {:?}", response.status());
+        }
+
+        if !response.status().is_success() {
+            return Err(Box::from(format!(
+                "Response indicates failure: {}",
+                response.status()
+            )));
+        }
+
+        let faults: Vec<AcsFault> = response.json()?;
+        Ok(faults)
+    }
+
+    /// Deletes a task. Ok(false) when the ACS no longer has it - it ran in
+    /// the meantime, or was deleted - which `delete_task` reports as an error.
+    pub fn delete_task_if_present(
+        &self,
+        task_id: &str,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        if !matches!(self.acs_type, AcsType::GenieAcs) {
+            return Err(Box::from("Unknown ACS type"));
+        }
+
+        let url = format!("{}/tasks/{}", self.addr, task_id);
+
+        if self.debug_log {
+            eprintln!("[delete_task] URL: {}", url);
+        }
+
+        let response = self.client.delete(&url).send()?;
+
+        if self.debug_log {
+            eprintln!("[delete_task] Status: {:?}", response.status());
+        }
+
+        if response.status().is_success() {
+            return Ok(true);
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        return Err(Box::from(format!(
+            "Response indicates failure: {}",
+            response.status()
+        )));
+    }
 }
 
 #[cfg(test)]
@@ -957,5 +1047,113 @@ mod tests {
             None
         );
         assert_eq!(AcsConnection::parse_timestamp(&Value::Bool(true)), None);
+    }
+}
+
+#[cfg(test)]
+mod task_rpc_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    /// Serves one request with `status` and `body`; returns the URL and the
+    /// request line it got.
+    fn serve_once(status: u16, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).is_err() || h == "\r\n" || h.is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut buf = vec![0u8; len];
+            let _ = reader.read_exact(&mut buf);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                body.len(),
+                body
+            );
+            line.trim().to_string()
+        });
+        (addr, handle)
+    }
+
+    fn conn(addr: String) -> AcsConnection {
+        AcsConnection::new(AcsType::GenieAcs, addr)
+    }
+
+    #[test]
+    fn a_task_the_device_ran_is_completed() {
+        let (addr, h) = serve_once(200, r#"{"_id":"t1","name":"addObject"}"#);
+        let s = conn(addr)
+            .submit_add_del_object("DEV-1".into(), true, "Device.X.".into())
+            .unwrap();
+        assert_eq!(
+            s,
+            TaskSubmission {
+                task_id: "t1".into(),
+                completed: true
+            }
+        );
+        assert!(h
+            .join()
+            .unwrap()
+            .starts_with("POST /devices/DEV-1/tasks?connection_request"));
+    }
+
+    #[test]
+    fn a_task_left_listed_is_not_completed_and_keeps_its_id() {
+        let (addr, _h) = serve_once(202, r#"{"_id":"t2","name":"addObject"}"#);
+        let s = conn(addr)
+            .submit_add_del_object("DEV-1".into(), true, "Device.X.".into())
+            .unwrap();
+        assert_eq!(s.task_id, "t2");
+        assert!(!s.completed);
+    }
+
+    #[test]
+    fn a_refused_task_is_an_error() {
+        let (addr, _h) = serve_once(400, "bad");
+        assert!(conn(addr)
+            .submit_add_del_object("DEV-1".into(), true, "Device.X.".into())
+            .is_err());
+    }
+
+    #[test]
+    fn deleting_a_task_that_is_gone_is_not_an_error() {
+        let (addr, h) = serve_once(404, "");
+        assert!(!conn(addr).delete_task_if_present("t3").unwrap());
+        assert_eq!(h.join().unwrap(), "DELETE /tasks/t3 HTTP/1.1");
+        let (addr, _h) = serve_once(200, "");
+        assert!(conn(addr).delete_task_if_present("t3").unwrap());
+        let (addr, _h) = serve_once(500, "");
+        assert!(conn(addr).delete_task_if_present("t3").is_err());
+    }
+
+    #[test]
+    fn faults_are_listed_per_device() {
+        let (addr, h) = serve_once(
+            200,
+            r#"[{"_id":"DEV-1:task_t4","device":"DEV-1","channel":"task_t4","code":"cwmp.9002","message":"Internal error","retries":2}]"#,
+        );
+        let faults = conn(addr).list_faults("DEV-1").unwrap();
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0].task_id(), Some("t4"));
+        assert_eq!(faults[0].retries, 2);
+        let line = h.join().unwrap();
+        assert!(line.starts_with("GET /faults?query="), "{}", line);
+        assert!(line.contains("DEV-1"), "{}", line);
     }
 }
